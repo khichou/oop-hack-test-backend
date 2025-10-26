@@ -1,0 +1,416 @@
+syntax = "proto3";
+
+package appeals.v1;
+
+option go_package = "github.com/yourorg/appeals/gen/appeals/v1;appealsv1";
+option java_multiple_files = true;
+option java_package = "appeals.v1";
+option java_outer_classname = "AppealsProto";
+
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+
+// ============================================================================
+// RESOURCE MODELS
+// ============================================================================
+
+// Claim is an intake object that may lead to an appeal Case.
+// Hackathon note: you can ingest claims and auto-create a Case when denied=true.
+message Claim {
+  // Resource name (e.g., "claims/abc123" now; can be upgraded later).
+  string name = 1;
+
+  // Basic linkage & adjudication signals from the source system.
+  string payer_id = 2;     // payer or plan identifier
+  string member_id = 3;    // patient/member identifier
+  string provider_id = 4;  // submitting provider identifier
+  bool denied = 5;         // true if the prior-auth was denied
+
+  // Server-managed timestamps.
+  google.protobuf.Timestamp create_time = 6;
+  google.protobuf.Timestamp update_time = 7;
+}
+
+// Case is the active work package for an appeal. It owns state and an inline
+// list of artifact pointers. All activity is recorded as append-only Events.
+message Case {
+  // Resource name (e.g., "cases/case_123").
+  string name = 1;
+
+  // Optional: parent Claim resource name if you ingest claims separately.
+  string claim = 2;
+
+  // Compact lifecycle; use Events for fine-grained progress.
+  enum State {
+    STATE_UNSPECIFIED = 0;
+
+    // Agent is actively working (gathering, analyzing, drafting).
+    PROCESSING = 1;
+
+    // Blocked on provider response (chat/upload).
+    PENDING_PROVIDER = 2;
+
+    // Evidence compiled; awaiting human sign-off.
+    READY_FOR_REVIEW = 3;
+
+    // Appeal submitted to payer (portal/API); awaiting outcome.
+    SUBMITTED = 4;
+
+    // Finalized (approved/denied/withdrawn). Details in artifacts/events.
+    CLOSED = 5;
+  }
+  State state = 3;
+
+  // Submission deadline (for SLA/alerts).
+  google.protobuf.Timestamp due_time = 4;
+
+  // Human owner for routing (email/UID).
+  string owner = 5;
+
+  // Short rolling summary for list cards (compute server-side).
+  string summary = 6;
+
+  // Inline artifact pointers; file bytes live in blob storage (GCS/S3/etc).
+  // Treat as append-only in practice; prefer adding a new entry vs mutation.
+  repeated Artifact artifacts = 7;
+
+  // Server-managed timestamps and ETag (optimistic concurrency on Patch).
+  google.protobuf.Timestamp create_time = 8;
+  google.protobuf.Timestamp update_time = 9;
+  string etag = 10;
+}
+
+// Artifact describes a single evidence/document pointer attached to a Case.
+message Artifact {
+  // Stable within the Case; referenced by ChatMessage.attachment_ids, etc.
+  string id = 1;
+
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    AGENT_DRAFT = 1;     // agent-generated draft appeal or note
+    EHR_DOC = 2;         // record fetched from EHR
+    PROVIDER_UPLOAD = 3; // file uploaded by provider
+    WEB_STUDY = 4;       // literature/evidence from the web
+    PAYER_RESPONSE = 5;  // submission receipt, payer message, etc.
+  }
+  Kind kind = 2;
+
+  string title = 3;        // human-friendly title for UI
+  string uri = 4;          // gs://..., s3://..., or https://...
+  string mime_type = 5;    // e.g., application/pdf
+  string sha256 = 6;       // content hash for dedup/audit
+  int64 size_bytes = 7;    // optional: raw size for UI hints
+
+  enum Source {
+    SOURCE_UNSPECIFIED = 0;
+    AGENT = 1;     // produced by the agent
+    PROVIDER = 2;  // supplied by provider
+    SYSTEM = 3;    // system integration (EHR, payer, etc.)
+  }
+  Source source = 8;
+
+  enum ScanStatus {
+    SCAN_STATUS_UNSPECIFIED = 0;
+    PENDING = 1; // upload received, scanning pending
+    CLEAN = 2;   // passed AV/malware checks
+    BLOCKED = 3; // quarantined/blocked
+  }
+  ScanStatus scan_status = 9;
+
+  // If this supersedes another artifact (simple versioning).
+  string supersedes = 10;
+
+  // When the artifact pointer was added.
+  google.protobuf.Timestamp created_at = 11;
+}
+
+// Event is the append-only timeline entry under a Case. It powers the detailed
+// case view, audit, and developer debugging (via visibility levels).
+message Event {
+  // Resource name (e.g., "cases/case_123/events/evt_9").
+  string name = 1;
+
+  // Parent Case resource name.
+  string case_name = 2;
+
+  // Monotonic ordering cursor for streaming/resume (global or per-tenant).
+  int64 offset = 3;
+
+  // Server-assigned creation time.
+  google.protobuf.Timestamp create_time = 4;
+
+  // Correlates multiple events produced by the same agent pass.
+  string run_id = 5;
+
+  // Sequence number within run_id (1..N). Enables idempotent CreateEvent.
+  int32 step_seq = 6;
+
+  // Controls which events appear by default in UI streams.
+  enum Visibility {
+    VISIBILITY_UNSPECIFIED = 0;
+    AUDIT = 1; // user-visible, retained per compliance
+    DEBUG = 2; // developer breadcrumbs; may be pruned/hidden by default
+  }
+  Visibility visibility = 7;
+
+  // Only one payload per event. Prefer small, frequent, append-only entries.
+  oneof payload {
+    ChatMessage chat_message = 10;
+    StatusChange status_change = 11;
+    ArtifactAdded artifact_added = 12;
+    ToolRun tool_run = 13;
+    Note note = 14;
+
+    // Optional, for live progress without cluttering user-visible timeline.
+    AgentRunStarted agent_run_started = 20;
+    AgentRunProgress agent_run_progress = 21;
+    AgentRunCompleted agent_run_completed = 22;
+  }
+}
+
+// A human- or agent-authored chat message associated with the Case.
+message ChatMessage {
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    SYSTEM = 1;
+    AGENT = 2;
+    PROVIDER = 3;
+    STAFF = 4;
+  }
+  Role role = 1;
+
+  // Plaintext body (keep PHI minimal; put docs in artifacts).
+  string text = 2;
+
+  // References artifacts by id within Case.artifacts.
+  repeated string attachment_ids = 3;
+}
+
+// Records a Case state transition; typically emitted by the server on PatchCase.
+message StatusChange {
+  Case.State from = 1;
+  Case.State to = 2;
+}
+
+// Announces a newly added artifact. Server should also append to Case.artifacts.
+message ArtifactAdded {
+  Artifact artifact = 1;
+}
+
+// Trace a single tool invocation. Use AUDIT for decisive steps, DEBUG for noise.
+message ToolRun {
+  string tool = 1;        // e.g., "ehr.search", "web.search", "payer.submit"
+  string input_json = 2;  // raw JSON input (sanitized)
+  string output_ref = 3;  // produced artifact id or opaque handle
+  int32 latency_ms = 4;
+  enum Status { STATUS_UNSPECIFIED = 0; OK = 1; ERROR = 2; }
+  Status status = 5;
+  string error_message = 6;
+}
+
+// Internal staff note (not shown to provider). Enforce via UI policy/ACLs.
+message Note {
+  string text = 1;
+}
+
+// Emitted when an agent pass starts (usually DEBUG).
+message AgentRunStarted {
+  string agent_version = 1; // e.g., "appeal-bot@v0.5.2"
+  string purpose = 2;       // e.g., "DRAFT_APPEAL" | "COLLECT_CONTEXT"
+}
+
+// Lightweight progress breadcrumb (usually DEBUG; coalesce to ~1–2s cadence).
+message AgentRunProgress {
+  string stage = 1;    // e.g., "EHR_SEARCH", "WEB_EVIDENCE_SCAN", "DRAFTING"
+  string message = 2;  // short human-readable breadcrumb
+  int32 completed = 3; // optional: % complete (0..100)
+}
+
+// Summarizes the run outcome for the timeline.
+message AgentRunCompleted {
+  enum Outcome { OUTCOME_UNSPECIFIED = 0; OK = 1; NEEDS_INPUT = 2; ERROR = 3; }
+  Outcome outcome = 1;
+  string summary = 2;                 // concise paragraph for UI
+  repeated string artifact_ids = 3;   // artifacts produced during this run
+  string error_message = 4;           // present if outcome==ERROR
+}
+
+// CaseIndex is a compact projection sent on the "cases" stream to power list
+// views without fetching full Case or Events.
+message CaseIndex {
+  string case_name = 1; // Case resource name
+  Case.State state = 2;
+  google.protobuf.Timestamp updated_at = 3;
+  string etag = 4;
+  google.protobuf.Timestamp due_time = 5;
+
+  // Derived hints for list UIs; compute server-side.
+  string last_message_preview = 6;
+  int32 unread_from_provider = 7;
+  int64 latest_event_offset = 8; // where the detailed stream is caught up to
+}
+
+// ============================================================================
+// REQUESTS / RESPONSES
+// ============================================================================
+
+// --- Claims ---
+
+// Create a Claim (idempotent). If denied=true, your backend may auto-create a Case.
+message CreateClaimRequest {
+  string parent = 1;
+  Claim claim = 2;
+  string request_id = 3;
+}
+
+message GetClaimRequest {
+  string name = 1;
+}
+
+message ListClaimsRequest {
+  string parent = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+  string filter = 4;
+  string order_by = 5;
+}
+message ListClaimsResponse {
+  repeated Claim claims = 1;
+  string next_page_token = 2;
+}
+
+// --- Cases ---
+
+message CreateCaseRequest {
+  string parent = 1;
+  Case case_param = 2;
+  string case_id = 3;
+  string request_id = 4;
+}
+
+message GetCaseRequest {
+  string name = 1;
+}
+
+message ListCasesRequest {
+  string parent = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+  string filter = 4;
+  string order_by = 5;
+}
+message ListCasesResponse {
+  repeated Case cases = 1;
+  string next_page_token = 2;
+}
+
+// Patch a Case using a field mask (AIP-134) with optimistic concurrency via ETag.
+message PatchCaseRequest {
+  Case case_param = 1;
+  google.protobuf.FieldMask update_mask = 2;
+  string if_match = 3;
+}
+
+// --- Events ---
+
+// Append an Event to a Case timeline. Use {run_id, step_seq} for idempotency.
+message CreateEventRequest {
+  string parent = 1;
+  Event event = 2;
+  string request_id = 3;
+}
+
+message GetEventRequest {
+  string name = 1;
+}
+
+message ListEventsRequest {
+  string parent = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+  string filter = 4;
+  string order_by = 5;
+  int64 since_offset = 6;
+}
+message ListEventsResponse {
+  repeated Event events = 1;
+  string next_page_token = 2;
+  int64 last_offset = 3;
+}
+
+// --- Streaming ---
+
+// StreamCases pushes compact upserts for Cases to power list/board UIs.
+// Keep one calm connection per user; open per-case event streams only when needed.
+message StreamCasesRequest {
+  string parent = 1;
+  string assignee = 2;
+  repeated Case.State states = 3;
+  string filter = 4;
+  int64 since_offset = 5;
+}
+message StreamCasesResponse {
+  oneof change {
+    CaseIndex upsert = 1;
+    string deleted_case_name = 2;
+  }
+  int64 offset = 3;
+}
+
+// StreamCaseEvents pushes full-fidelity Events for a single Case.
+// Default to AUDIT visibility; dev tools can enable DEBUG via include_debug.
+message StreamCaseEventsRequest {
+  string name = 1;
+  // Removed since_offset - stream returns ALL events for the case
+  repeated string types = 2;  // Optional: filter by event types
+  bool include_debug = 3;      // Optional: include DEBUG visibility events
+}
+message StreamCaseEventsResponse {
+  Event event = 1;
+}
+
+// ============================================================================
+// SERVICES
+// ============================================================================
+
+service ClaimsService {
+  // Ingest a Claim. If denied=true, your backend may auto-create a Case.
+  rpc CreateClaim(CreateClaimRequest) returns (Claim);
+
+  // Fetch a single Claim by resource name.
+  rpc GetClaim(GetClaimRequest) returns (Claim);
+
+  // List Claims within a scope with basic filtering/pagination.
+  rpc ListClaims(ListClaimsRequest) returns (ListClaimsResponse);
+}
+
+service CasesService {
+  // Create a Case (you may also create automatically on denied claims).
+  rpc CreateCase(CreateCaseRequest) returns (Case);
+
+  // Fetch a single Case by resource name.
+  rpc GetCase(GetCaseRequest) returns (Case);
+
+  // List Cases with filtering/pagination (state, owner, due windows).
+  rpc ListCases(ListCasesRequest) returns (ListCasesResponse);
+
+  // Update selected Case fields via field mask with ETag concurrency.
+  rpc PatchCase(PatchCaseRequest) returns (Case);
+
+  // Server-stream compact CaseIndex updates for inbox/board UIs.
+  rpc StreamCases(StreamCasesRequest) returns (stream StreamCasesResponse);
+}
+
+service EventsService {
+  // Append an Event to the Case timeline (append-only; no updates/deletes).
+  rpc CreateEvent(CreateEventRequest) returns (Event);
+
+  // Fetch a single Event by resource name.
+  rpc GetEvent(GetEventRequest) returns (Event);
+
+  // Page through Events; use since_offset for tailing.
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+
+  // Server-stream detailed Events for a specific Case.
+  rpc StreamCaseEvents(StreamCaseEventsRequest) returns (stream StreamCaseEventsResponse);
+}

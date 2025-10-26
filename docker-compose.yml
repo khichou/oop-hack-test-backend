@@ -1,0 +1,85 @@
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:7
+    container_name: claims-mongodb
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: appeals_db
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - claims-network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/appeals_db --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mongo-init-replica:
+    image: mongo:7
+    container_name: mongo-init-replica
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - claims-network
+    command: >
+      mongosh --host mongodb:27017 --eval
+      "try {
+        rs.status();
+        print('Replica set already initialized');
+      } catch(e) {
+        rs.initiate({
+          _id: 'rs0',
+          members: [{_id: 0, host: 'mongodb:27017'}]
+        });
+        print('Replica set initialized');
+      }"
+    restart: "no"
+
+  mongo-express:
+    image: mongo-express:latest
+    container_name: claims-mongo-ui
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://mongodb:27017/
+      ME_CONFIG_MONGODB_SERVER: mongodb
+      ME_CONFIG_BASICAUTH_USERNAME: admin
+      ME_CONFIG_BASICAUTH_PASSWORD: admin123
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - claims-network
+
+  claim-service:
+    build:
+      context: .
+      dockerfile: src/main/docker/Dockerfile.jvm
+    container_name: claim-service
+    ports:
+      - "8080:8080"
+      - "9000:9000"
+    environment:
+      QUARKUS_MONGODB_CONNECTION_STRING: mongodb://mongodb:27017/?replicaSet=rs0
+      QUARKUS_MONGODB_DATABASE: appeals_db
+      QUARKUS_GRPC_SERVER_PORT: 9000
+      QUARKUS_HTTP_PORT: 8080
+    depends_on:
+      mongo-init-replica:
+        condition: service_completed_successfully
+    networks:
+      - claims-network
+
+volumes:
+  mongodb_data:
+    driver: local
+
+networks:
+  claims-network:
+    driver: bridge
